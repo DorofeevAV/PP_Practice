@@ -1,0 +1,9 @@
+train: images/train
+val: images/val
+test: images/test
+names:
+  0: red
+  1: green
+  2: blue
+  3: yellow
+  4: pink
