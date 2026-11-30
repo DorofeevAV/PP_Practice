@@ -270,30 +270,40 @@ class _OneToOne(nn.Module):
         self.register_buffer("grid", torch.cat(grids), persistent=False)
         self.register_buffer("strides", torch.cat(strides), persistent=False)
 
-    def forward(self, features):
-        """Отбирает кандидатов и возвращает их рамки и классы."""
+    def raw(self, features):
+        """Возвращает расстояния и логиты для всех позиций батча."""
         boxes = [box(x).flatten(2) for box, x in
                  zip(self.one2one_cv2, features)]
         scores = [cls(x).flatten(2) for cls, x in
                   zip(self.one2one_cv3, features)]
-        distances = torch.cat(boxes, dim=2)[0].transpose(0, 1)
-        scores = torch.cat(scores, dim=2)[0].transpose(0, 1).sigmoid()
+        return torch.cat(boxes, 2).transpose(1, 2), torch.cat(
+            scores, 2
+        ).transpose(1, 2)
+
+    def decode(self, distances, logits):
+        """Возвращает лучшие детекции каждого кадра батча."""
+        scores = logits.sigmoid()
 
         # Сначала выбираем позиции, затем лучшие пары «позиция, класс».
-        candidates = scores.amax(dim=1).topk(self.max_detections).indices
-        values, indices = scores[candidates].flatten().topk(
-            self.max_detections
+        candidates = scores.amax(dim=2).topk(self.max_detections).indices
+        selected = scores.gather(
+            1, candidates.unsqueeze(2).expand(-1, -1, self.classes)
         )
-        anchors = candidates[indices // self.classes]
+        values, indices = selected.flatten(1).topk(self.max_detections)
+        anchors = candidates.gather(1, indices // self.classes)
         classes = (indices % self.classes).float()
 
         # Декодируем координаты только для выбранных рамок.
         centers = self.grid[anchors]
-        left, right = distances[anchors].chunk(2, dim=1)
-        corners = torch.cat((centers - left, centers + right), dim=1)
+        selected = distances.gather(1, anchors.unsqueeze(2).expand(-1, -1, 4))
+        left, right = selected.chunk(2, dim=2)
+        corners = torch.cat((centers - left, centers + right), dim=2)
         corners = corners * self.strides[anchors]
-        result = torch.cat((corners, values[:, None], classes[:, None]), 1)
-        return result.unsqueeze(0)
+        return torch.cat((corners, values[..., None], classes[..., None]), 2)
+
+    def forward(self, features):
+        """Отбирает кандидатов и возвращает их рамки и классы."""
+        return self.decode(*self.raw(features))
 
 
 class Yolo26nRings(nn.Module):
@@ -352,7 +362,10 @@ class Yolo26nRings(nn.Module):
         """Возвращает пиксельные xyxy, уверенность и индекс класса."""
         if tuple(image.shape) != self.input_shape:
             raise ValueError(f"Ожидается тензор RGB {self.input_shape}")
+        return self.head(self._features(image))
 
+    def _features(self, image):
+        """Строит три карты признаков для обучения и инференса."""
         # Признаки P3, P4, P5 соответствуют шагам 8, 16 и 32.
         p3 = self.stem(image)
         p4 = self.backbone_p4(p3)
@@ -365,4 +378,4 @@ class Yolo26nRings(nn.Module):
         # Возвращаем уточнённые признаки в карты меньшего разрешения.
         out_p4 = self.bottom_p4(torch.cat((self.down_p3(out_p3), top_p4), 1))
         out_p5 = self.bottom_p5(torch.cat((self.down_p4(out_p4), p5), 1))
-        return self.head((out_p3, out_p4, out_p5))
+        return out_p3, out_p4, out_p5
