@@ -316,7 +316,7 @@ class Yolo26nRings(nn.Module):
     Основная сеть извлекает признаки P3, P4 и P5. Затем признаки
     объединяются сначала от грубых карт к детальным, потом от
     детальных к грубым. Голова one-to-one использует все три
-    масштаба. `class_names` задаёт порядок пяти классов колец.
+    масштаба. `class_names` задаёт порядок классов на выходе.
 
     После загрузки весов детектор возвращает `max_detections`
     кандидатов. Строка результата содержит [x1, y1, x2, y2,
@@ -326,11 +326,15 @@ class Yolo26nRings(nn.Module):
     """
 
     input_shape = (1, 3, 352, 640)
-    class_names = ("red", "green", "blue", "yellow", "pink")
     max_detections = 300
 
-    def __init__(self):
+    def __init__(self, class_names):
         super().__init__()
+        self.class_names = tuple(class_names)
+        if not self.class_names or len(set(self.class_names)) != len(
+            self.class_names
+        ):
+            raise ValueError("Укажите непустой список уникальных классов.")
         self.stem = nn.Sequential(
             _Conv(3, 16, 3, 2),
             _Conv(16, 32, 3, 2),

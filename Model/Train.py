@@ -1,136 +1,33 @@
-"""Обучение YOLO26n на COCO Detection из CVAT средствами PyTorch."""
+"""Обучение, оценка и инференс YOLO26n средствами PyTorch."""
 
-import errno
-import json
 import math
-import sys
 from pathlib import Path
-from shutil import move
-from tempfile import TemporaryDirectory
 from time import perf_counter
 
-import cv2
 import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.fusion import fuse_conv_bn_eval
-from torch.utils.data import DataLoader, Dataset
 
 from .yolo26n import Yolo26nRings, _Conv
 
 
-class CvatDataset(Dataset):
-    """Читает JPEG и рамки одной выборки из общей разметки CVAT.
-
-    Координаты COCO (x, y, ширина, высота) переводятся в xyxy.
-    Изображение и рамки преобразуются одной геометрией к входу
-    640×352. Фоновые кадры возвращаются с пустым списком рамок.
-    """
-
-    def __init__(self, root, split):
-        self.root = Path(root).resolve()
-        annotation_path = self.root / "annotations_cvat.json"
-        with annotation_path.open(encoding="utf-8") as file:
-            coco = json.load(file)
-
-        names = Yolo26nRings.class_names
-        categories = {item["id"]: item["name"] for item in coco["categories"]}
-        if sorted(categories.values()) != sorted(names):
-            raise ValueError("Классы CVAT отличаются от классов модели.")
-        class_ids = {
-            key: names.index(name) for key, name in categories.items()
-        }
-
-        # Рамки и номера классов собираются один раз при чтении JSON.
-        targets = {}
-        for ann in coco["annotations"]:
-            if ann.get("iscrowd", 0):
-                continue
-            x, y, width, height = ann["bbox"]
-            label = class_ids[ann["category_id"]]
-            targets.setdefault(ann["image_id"], []).append(
-                (x, y, x + width, y + height, label)
-            )
-
-        self.samples = []
-        for item in coco["images"]:
-            relative = Path(item["file_name"])
-            if relative.parts[:2] != ("images", split):
-                continue
-            path = (self.root / relative).resolve()
-            if not path.is_relative_to(self.root / "images" / split):
-                raise ValueError(f"Недопустимый путь в разметке — {relative}")
-            size = item["height"], item["width"]
-            objects = targets.get(item["id"], [])
-            self.samples.append((path, size, objects))
-        if not self.samples:
-            raise ValueError(f"В разметке нет выборки {split}.")
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, index):
-        path, size, objects = self.samples[index]
-        # NumPy позволяет читать пути с кириллицей в Windows.
-        encoded = np.fromfile(path, dtype=np.uint8)
-        image = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-        if image is None or image.shape[:2] != size:
-            raise ValueError(f"Размер изображения отличается от CVAT — {path}")
-        height, width = size
-        out_h, out_w = Yolo26nRings.input_shape[2:]
-        if width * 9 == height * 16:
-            # Воспроизводим срез по 4 строки с краёв кадра на плате.
-            scaled_w, scaled_h = out_w, out_h + 8
-            dx, dy = 0, -4
-            image = cv2.resize(image, (scaled_w, scaled_h))[4:-4]
-        else:
-            # Вертикальный кадр сохраняет пропорции за счёт полей.
-            scale = min(out_w / width, out_h / height)
-            scaled_w = max(1, round(width * scale))
-            scaled_h = max(1, round(height * scale))
-            dx, dy = (out_w - scaled_w) // 2, (out_h - scaled_h) // 2
-            resized = cv2.resize(image, (scaled_w, scaled_h))
-            image = np.full((out_h, out_w, 3), 114, dtype=np.uint8)
-            image[dy:dy + scaled_h, dx:dx + scaled_w] = resized
-
-        # Обрезанная за пределами кадра часть рамки не участвует в loss.
-        rows = torch.tensor(objects, dtype=torch.float32).reshape(-1, 5)
-        x1, y1, x2, y2, labels = rows.unbind(dim=1)
-        x1 = (x1 * (scaled_w / width) + dx).clamp(0, out_w)
-        x2 = (x2 * (scaled_w / width) + dx).clamp(0, out_w)
-        y1 = (y1 * (scaled_h / height) + dy).clamp(0, out_h)
-        y2 = (y2 * (scaled_h / height) + dy).clamp(0, out_h)
-        keep = (x2 > x1) & (y2 > y1)
-        boxes = torch.stack((x1, y1, x2, y2), dim=1)[keep]
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        image = torch.from_numpy(rgb).permute(2, 0, 1)
-        return image, boxes, labels[keep].long()
+def _check_class_names(state, class_names):
+    """Проверяет порядок классов у весов с метаданными."""
+    saved_names = state.get("class_names")
+    if saved_names is not None and tuple(saved_names) != tuple(class_names):
+        raise ValueError(
+            f"Порядок классов в весах {tuple(saved_names)} отличается "
+            f"от порядка классов датасета {tuple(class_names)}."
+        )
 
 
-def _collate(samples):
-    """Собирает кадры и дополняет списки объектов меткой −1."""
-    images, frames, classes = zip(*samples)
-    count = max(1, max(map(len, frames)))
-    boxes = torch.zeros((len(images), count, 4), dtype=torch.float32)
-    labels = torch.full((len(images), count), -1, dtype=torch.long)
-    for index, (frame_boxes, frame_labels) in enumerate(zip(frames, classes)):
-        boxes[index, :len(frame_boxes)] = frame_boxes
-        labels[index, :len(frame_labels)] = frame_labels
-    return torch.stack(images), boxes, labels
-
-
-def make_loader(dataset_dir, split, batch_size, device, workers=0):
-    """Создаёт батчи RGB в uint8 и перемешивает только train."""
-    return DataLoader(
-        CvatDataset(dataset_dir, split),
-        batch_size=batch_size,
-        shuffle=split == "train",
-        collate_fn=_collate,
-        num_workers=workers,
-        persistent_workers=workers > 0,
-        pin_memory=device.type == "cuda",
-    )
+def _load_inference_weights(weights_path, class_names):
+    """Читает новые и прежние файлы с весами для инференса."""
+    state = torch.load(weights_path, map_location="cpu", weights_only=True)
+    _check_class_names(state, class_names)
+    return state.get("weights", state)
 
 
 class TrainableYolo26n(Yolo26nRings):
@@ -138,12 +35,12 @@ class TrainableYolo26n(Yolo26nRings):
 
     Перед активацией свёрток BatchNorm стабилизирует обучение
     со случайных весов. Сеть возвращает расстояния и логиты
-    формата [B, 4620, 4] и [B, 4620, 5] для вычисления потерь.
+    формата [B, 4620, 4] и [B, 4620, C], где C — число классов.
     При экспорте BatchNorm объединяется со свёртками.
     """
 
-    def __init__(self):
-        super().__init__()
+    def __init__(self, class_names):
+        super().__init__(class_names)
         for block in tuple(self.modules()):
             if isinstance(block, _Conv):
                 conv = block.conv
@@ -169,9 +66,7 @@ class TrainableYolo26n(Yolo26nRings):
         Свёртки уже содержат вклад BatchNorm. Нормализация начинает
         с тождественного преобразования в режиме инференса.
         """
-        weights = torch.load(
-            weights_path, map_location="cpu", weights_only=True
-        )
+        weights = _load_inference_weights(weights_path, self.class_names)
         for name, block in self.named_modules():
             if not isinstance(block, _Conv):
                 continue
@@ -397,6 +292,7 @@ def load_training_checkpoint(train_dir, model, optimizer, scaler):
     state = torch.load(
         latest_checkpoint(train_dir), map_location="cpu", weights_only=True
     )
+    _check_class_names(state, model.class_names)
     model.load_state_dict(state["model"])
     optimizer.load_state_dict(state["optimizer"])
     if state["scaler"]:
@@ -404,17 +300,52 @@ def load_training_checkpoint(train_dir, model, optimizer, scaler):
     return state["history"]
 
 
+def setup_training(model, device, learning_rate, train_dir, data_dir, name):
+    """Готовит оптимизатор, восстанавливает эпоху или начальные веса."""
+    optimizer, scaler, amp_dtype = prepare_training(
+        model, device, learning_rate
+    )
+    try:
+        history = load_training_checkpoint(
+            train_dir, model, optimizer, scaler,
+        )
+    except FileNotFoundError:
+        if name and (Path(name).name != name or name == ".."):
+            raise ValueError("Укажите имя файла модели в каталоге data.")
+        initial_path = data_dir / name
+        loaded_path = None
+        if name and initial_path.is_file():
+            if initial_path.resolve().parent != data_dir.resolve():
+                raise ValueError("Файл модели должен находиться в data.")
+            model.initialize_from_best(initial_path)
+            loaded_path = initial_path
+        train_dir.mkdir(parents=True, exist_ok=True)
+        return optimizer, scaler, amp_dtype, [], loaded_path
+
+    # При продолжении используем шаг из параметров текущего запуска.
+    for group in optimizer.param_groups:
+        group["lr"] = learning_rate
+    return optimizer, scaler, amp_dtype, history, None
+
+
 def save_training_checkpoint(
     train_dir, best_path, model, optimizer, scaler, history, *, save_best
 ):
     """Сохраняет отдельный чекпоинт эпохи и лучшие веса инференса."""
     train_dir = Path(train_dir)
-    epoch = history[-1]["epoch"]
+    epoch = int(history[-1]["epoch"])
     if save_best:
-        _save_checkpoint(model.inference_weights(), Path(best_path))
+        _save_checkpoint(
+            {
+                "weights": model.inference_weights(),
+                "class_names": model.class_names,
+            },
+            Path(best_path),
+        )
     _save_checkpoint(
         {
             "model": model.state_dict(),
+            "class_names": model.class_names,
             "optimizer": optimizer.state_dict(),
             "scaler": scaler.state_dict(),
             "history": history,
@@ -423,23 +354,23 @@ def save_training_checkpoint(
     )
 
 
-def load_inference_model(weights_path, device):
+def load_inference_model(weights_path, device, *, class_names):
     """Загружает веса лучшей эпохи в детектор для инференса."""
-    model = Yolo26nRings()
-    weights = torch.load(weights_path, map_location="cpu", weights_only=True)
+    weights = _load_inference_weights(weights_path, class_names)
+    model = Yolo26nRings(class_names)
     model.load_state_dict(weights, strict=True)
     return model.to(device).eval()
 
 
 @torch.inference_mode()
-def evaluate(weights_path, loader, device, threshold=0.25):
+def evaluate(weights_path, loader, device, threshold=0.25, *, class_names):
     """Считает precision, recall и mAP50 на отложенных кадрах.
 
     AP50 использует все 300 кандидатов на изображение, упорядоченных
     по уверенности для каждого класса. Precision и recall выводятся
     для заданного порога уверенности. IoU совпадения равен 0,5.
     """
-    model = load_inference_model(weights_path, device)
+    model = load_inference_model(weights_path, device, class_names=class_names)
     class_count = len(model.class_names)
     observations = [[] for _ in range(class_count)]
     totals = np.zeros(class_count, dtype=np.int64)
@@ -499,123 +430,3 @@ def evaluate(weights_path, loader, device, threshold=0.25):
         "Recall": hits / max(totals.sum(), 1),
         "mAP50": float(np.mean(aps)) if aps else 0.0,
     }
-
-
-def draw_boxes(frame, boxes, labels, class_names, scores=None, y_offset=0):
-    """Рисует рамки xyxy на кадре BGR и возвращает число рамок.
-
-    Смещение по вертикали возвращает координаты с обрезанного входа
-    модели к исходному видео. Для эталонной разметки scores не нужны.
-    """
-    colors = ((45, 55, 240), (65, 215, 75), (245, 145, 55),
-              (30, 220, 240), (210, 95, 245))  # Цвета классов в BGR.
-    height, width = frame.shape[:2]
-    bounds = (width - 1, height - 1) * 2
-    count = 0
-    for index, (box, label) in enumerate(zip(boxes, labels)):
-        coords = np.asarray(box) + (0, y_offset, 0, y_offset)
-        x1, y1, x2, y2 = np.rint(np.clip(coords, 0, bounds)).astype(int)
-        if x2 <= x1 or y2 <= y1:
-            continue
-        label = int(label)
-        color = colors[label]
-        caption = class_names[label]
-        if scores is not None:
-            caption += f" {scores[index]:.2f}"
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        position = (x1, max(16, y1 - 5))
-        font = cv2.FONT_HERSHEY_SIMPLEX
-        cv2.putText(frame, caption, position, font, 0.55, (0, 0, 0), 3)
-        cv2.putText(frame, caption, position, font, 0.55, color, 1)
-        count += 1
-    return count
-
-
-@torch.inference_mode()
-def write_annotated_video(
-    model, source, destination, threshold=0.25, *, progress=None
-):
-    """Записывает MP4 с рамками в размере исходного видео.
-
-    Возвращает число обработанных кадров и нарисованных рамок.
-    Частота кадров сохраняется, видео кодируется в H.264.
-    Обработчик progress получает число записанных и общее число кадров.
-    Если длина видео неизвестна, общее число передаётся как None.
-    """
-    destination = Path(destination)
-    device = model.head.grid.device
-    _, _, input_height, input_width = model.input_shape
-    frames = detections = 0
-    with TemporaryDirectory(prefix="yolo26n_video_") as scratch:
-        temporary = Path(scratch) / destination.name
-        capture = cv2.VideoCapture(str(source))
-        writer = None
-        try:
-            fps = capture.get(cv2.CAP_PROP_FPS)
-            width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            if not capture.isOpened() or not math.isfinite(fps) or fps <= 0:
-                raise RuntimeError(f"Не удалось открыть видео — {source}")
-            if width != input_width or height not in (input_height, 360):
-                size = f"{width}×{height}"
-                raise ValueError(f"Неожиданный размер видео — {size}")
-
-            # У кадра 640×360 срезаем по 4 строки, как на плате.
-            top = (height - input_height) // 2
-            # На Windows H.264 кодируется через Media Foundation.
-            backend = cv2.CAP_MSMF if sys.platform == "win32" else cv2.CAP_ANY
-            writer = cv2.VideoWriter(
-                str(temporary), backend, cv2.VideoWriter_fourcc(*"avc1"),
-                fps, (width, height),
-            )
-            if not writer.isOpened():
-                raise RuntimeError(
-                    "OpenCV не смог открыть MP4 с кодеком H.264."
-                )
-
-            if progress is not None:
-                frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
-                total = (
-                    int(frame_count)
-                    if math.isfinite(frame_count) and frame_count >= 1
-                    else None
-                )
-                progress(0, total)
-
-            while True:
-                ok, frame = capture.read()
-                if not ok:
-                    break
-                rgb = cv2.cvtColor(
-                    frame[top:top + input_height], cv2.COLOR_BGR2RGB
-                )
-                image = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0)
-                image = image.to(
-                    device=device, dtype=torch.float32,
-                    memory_format=torch.contiguous_format,
-                ).div_(255)
-                result = model(image)[0]
-                visible = result[result[:, 4] >= threshold].cpu().numpy()
-                count = draw_boxes(
-                    frame, visible[:, :4], visible[:, 5], model.class_names,
-                    visible[:, 4], y_offset=top,
-                )
-                writer.write(frame)
-                frames += 1
-                detections += count
-                if progress is not None:
-                    progress(frames, total)
-        finally:
-            capture.release()
-            if writer is not None:
-                writer.release()
-        if not frames:
-            raise RuntimeError("В видео не удалось прочитать ни одного кадра.")
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            temporary.replace(destination)
-        except OSError as error:
-            if error.errno != errno.EXDEV:
-                raise
-            move(temporary, destination)
-    return frames, detections
