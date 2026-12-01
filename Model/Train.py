@@ -1,9 +1,9 @@
 """Обучение YOLO26n на COCO Detection из CVAT средствами PyTorch."""
 
-import csv
 import errno
 import json
 import math
+import sys
 from pathlib import Path
 from shutil import move
 from tempfile import TemporaryDirectory
@@ -161,6 +161,38 @@ class TrainableYolo26n(Yolo26nRings):
     def forward(self, images):
         """Обрабатывает батч RGB и возвращает предсказания до Top-K."""
         return self.head.raw(self._features(images))
+
+    @torch.no_grad()
+    def initialize_from_best(self, weights_path):
+        """Восстанавливает обучаемую модель из весов для инференса.
+
+        Свёртки уже содержат вклад BatchNorm. Нормализация начинает
+        с тождественного преобразования в режиме инференса.
+        """
+        weights = torch.load(
+            weights_path, map_location="cpu", weights_only=True
+        )
+        for name, block in self.named_modules():
+            if not isinstance(block, _Conv):
+                continue
+            _, norm = block.conv
+            prefix = f"{name}.conv."
+            for key in ("weight", "bias"):
+                weights[f"{prefix}0.{key}"] = weights.pop(prefix + key)
+            weights[prefix + "1.weight"] = torch.full_like(
+                norm.weight, math.sqrt(1 + norm.eps)
+            )
+            weights[prefix + "1.bias"] = torch.zeros_like(norm.bias)
+            weights[prefix + "1.running_mean"] = torch.zeros_like(
+                norm.running_mean
+            )
+            weights[prefix + "1.running_var"] = torch.ones_like(
+                norm.running_var
+            )
+            weights[prefix + "1.num_batches_tracked"] = torch.zeros_like(
+                norm.num_batches_tracked
+            )
+        self.load_state_dict(weights, strict=True)
 
     @torch.no_grad()
     def inference_weights(self):
@@ -324,17 +356,22 @@ def run_epoch(
 def _save_checkpoint(state, path):
     """Заменяет файл чекпоинта после завершения записи."""
     temporary = path.with_suffix(".tmp")
-    torch.save(state, temporary)
-    temporary.replace(path)
+    try:
+        torch.save(state, temporary)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
-def write_csv(path, rows):
-    """Записывает историю или метрики с заголовками столбцов."""
-    columns = dict.fromkeys(key for row in rows for key in row)
-    with Path(path).open("w", encoding="utf-8-sig", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=list(columns))
-        writer.writeheader()
-        writer.writerows(rows)
+def latest_checkpoint(train_dir):
+    """Возвращает путь к чекпоинту с наибольшим номером эпохи."""
+    checkpoints = {
+        int(path.stem[6:]): path for path in Path(train_dir).glob("epoch_*.pt")
+        if path.is_file() and path.stem[6:].isdigit()
+    }
+    if not checkpoints:
+        raise FileNotFoundError(f"В {train_dir} нет сохранённых эпох.")
+    return checkpoints[max(checkpoints)]
 
 
 def prepare_training(model, device, learning_rate):
@@ -355,10 +392,10 @@ def prepare_training(model, device, learning_rate):
     return optimizer, scaler, amp_dtype
 
 
-def load_training_checkpoint(output_dir, model, optimizer, scaler):
+def load_training_checkpoint(train_dir, model, optimizer, scaler):
     """Восстанавливает параметры обучения и возвращает историю эпох."""
     state = torch.load(
-        Path(output_dir) / "last.pt", map_location="cpu", weights_only=True
+        latest_checkpoint(train_dir), map_location="cpu", weights_only=True
     )
     model.load_state_dict(state["model"])
     optimizer.load_state_dict(state["optimizer"])
@@ -368,13 +405,13 @@ def load_training_checkpoint(output_dir, model, optimizer, scaler):
 
 
 def save_training_checkpoint(
-    output_dir, model, optimizer, scaler, history, *, save_best
+    train_dir, best_path, model, optimizer, scaler, history, *, save_best
 ):
-    """Сохраняет прогресс, а при улучшении и веса для инференса."""
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    """Сохраняет отдельный чекпоинт эпохи и лучшие веса инференса."""
+    train_dir = Path(train_dir)
+    epoch = history[-1]["epoch"]
     if save_best:
-        _save_checkpoint(model.inference_weights(), output_dir / "best.pt")
+        _save_checkpoint(model.inference_weights(), Path(best_path))
     _save_checkpoint(
         {
             "model": model.state_dict(),
@@ -382,7 +419,7 @@ def save_training_checkpoint(
             "scaler": scaler.state_dict(),
             "history": history,
         },
-        output_dir / "last.pt",
+        train_dir / f"epoch_{epoch:03d}.pt",
     )
 
 
@@ -495,17 +532,20 @@ def draw_boxes(frame, boxes, labels, class_names, scores=None, y_offset=0):
 
 
 @torch.inference_mode()
-def write_annotated_video(model, source, destination, threshold=0.25):
-    """Записывает через OpenCV AVI с рамками в размере исходного видео.
+def write_annotated_video(
+    model, source, destination, threshold=0.25, *, progress=None
+):
+    """Записывает MP4 с рамками в размере исходного видео.
 
-    Возвращает количество кадров, число нарисованных рамок и кадр
-    для предпросмотра. Частота кадров берётся из исходного файла.
+    Возвращает число обработанных кадров и нарисованных рамок.
+    Частота кадров сохраняется, видео кодируется в H.264.
+    Обработчик progress получает число записанных и общее число кадров.
+    Если длина видео неизвестна, общее число передаётся как None.
     """
     destination = Path(destination)
     device = model.head.grid.device
     _, _, input_height, input_width = model.input_shape
     frames = detections = 0
-    preview_score = -1.0
     with TemporaryDirectory(prefix="yolo26n_video_") as scratch:
         temporary = Path(scratch) / destination.name
         capture = cv2.VideoCapture(str(source))
@@ -522,12 +562,25 @@ def write_annotated_video(model, source, destination, threshold=0.25):
 
             # У кадра 640×360 срезаем по 4 строки, как на плате.
             top = (height - input_height) // 2
+            # На Windows H.264 кодируется через Media Foundation.
+            backend = cv2.CAP_MSMF if sys.platform == "win32" else cv2.CAP_ANY
             writer = cv2.VideoWriter(
-                str(temporary), cv2.VideoWriter_fourcc(*"MJPG"),
+                str(temporary), backend, cv2.VideoWriter_fourcc(*"avc1"),
                 fps, (width, height),
             )
             if not writer.isOpened():
-                raise RuntimeError("Не удалось открыть AVI для записи.")
+                raise RuntimeError(
+                    "OpenCV не смог открыть MP4 с кодеком H.264."
+                )
+
+            if progress is not None:
+                frame_count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+                total = (
+                    int(frame_count)
+                    if math.isfinite(frame_count) and frame_count >= 1
+                    else None
+                )
+                progress(0, total)
 
             while True:
                 ok, frame = capture.read()
@@ -547,12 +600,11 @@ def write_annotated_video(model, source, destination, threshold=0.25):
                     frame, visible[:, :4], visible[:, 5], model.class_names,
                     visible[:, 4], y_offset=top,
                 )
-                best_score = float(visible[0, 4]) if count else 0.0
-                if best_score > preview_score:
-                    preview, preview_score = frame, best_score
                 writer.write(frame)
                 frames += 1
                 detections += count
+                if progress is not None:
+                    progress(frames, total)
         finally:
             capture.release()
             if writer is not None:
@@ -566,4 +618,4 @@ def write_annotated_video(model, source, destination, threshold=0.25):
             if error.errno != errno.EXDEV:
                 raise
             move(temporary, destination)
-    return frames, detections, preview
+    return frames, detections
